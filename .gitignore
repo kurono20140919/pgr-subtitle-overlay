@@ -1,0 +1,6 @@
+# files the program writes while it runs (they stay on the user's PC)
+settings.json
+ocr_log.txt
+ocr_test.txt
+ocr_test_log.txt
+marks/
