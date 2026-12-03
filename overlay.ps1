@@ -34,6 +34,8 @@ public class OverlayForm : Form
 
     // Leave this window out of screen captures, so the game text under it can be read (Windows 10 2004+).
     public bool HideFromCapture() { return SetWindowDisplayAffinity(Handle, 0x00000011); }
+    // v54: capture mode, to take a screenshot with the subtitle in it (the reading is paused meanwhile).
+    public bool ShowToCapture() { return SetWindowDisplayAffinity(Handle, 0x00000000); }
 
     [StructLayout(LayoutKind.Sequential)] struct RECT { public int L, T, R, B; }
     [StructLayout(LayoutKind.Sequential)] struct POINT { public int X, Y; }
@@ -528,10 +530,17 @@ public class OverlayForm : Form
     # v43: also read the text rows as white text only (see Read-Region). Kept in settings.json as "whiteBand";
     # false there turns it off (the reading is then as in v42). No row in the status panel.
     $script:whiteBandOn = $true
+    # v55: how often the screen is read, in seconds (settings.json "interval", 0.15 to 0.5; 0.25 when missing).
+    # The rules count time, not readings (Get-Steps), so they mean the same at any interval. Checked by replay:
+    # 0.25 and 0.15. At 0.2 a short line is taken as typed out only after 0.4 s (two readings), later than now.
+    $script:readEvery = 0.25
     if ($settings) {
         if ($settings.game) { $script:gameProc = [string]$settings.game }
         if ($settings.fit -eq $false) { $script:fitOn = $false }
         if ($settings.whiteBand -eq $false) { $script:whiteBandOn = $false }
+        if ($null -ne $settings.interval) {
+            try { $script:readEvery = [Math]::Min(0.5, [Math]::Max(0.15, [double]$settings.interval)) } catch { }
+        }
         foreach ($m in @('below', 'cover')) {
             $v = @($settings.$m)
             # (0.905 / 0.095 was the default before the name row was added: let the new default replace it.)
@@ -618,6 +627,7 @@ public class OverlayForm : Form
                 typing = $script:typeOn; choice = $script:choiceOn; panel = $script:panelOn; panelFree = $script:panelFree
                 mode = $script:mode; below = $script:place['below']; cover = $script:place['cover']; ver = $script:settingsVer
                 whiteBand = $script:whiteBandOn; stageAlias = $script:stageAlias; dev = [bool]$script:devOn
+                interval = $script:readEvery
             }
             [System.IO.File]::WriteAllText($settingsPath, ($o | ConvertTo-Json), $utf8)
         } catch { }
@@ -1169,7 +1179,8 @@ public class OverlayForm : Form
         @(10, 2, 0x24, 'Ctrl+Home      fit to the game window (press while the game is in front)'),
         @(11, 2, 0x23, 'Ctrl+End       subtitle under the game text / on top of it'),
         @(12, 2, 0x2D, 'Ctrl+Insert    status panel show / hide'),
-        @(13, 2, 0x4D, 'Ctrl+M         mark a problem: a MARK line in ocr_log.txt and a screenshot in marks\')
+        @(13, 2, 0x4D, 'Ctrl+M         mark a problem: a MARK line in ocr_log.txt and a screenshot in marks\'),
+        @(14, 2, 0x7B, 'Ctrl+F12       screenshot: game window, subtitle and panel only, into screenshots\ and the clipboard')
     )
     # (v53: Ctrl+M, the problem mark, only in developer mode)
     if (-not $script:devOn) { $hotkeys = @($hotkeys | Where-Object { $_[0] -ne 13 }) }
@@ -1207,6 +1218,70 @@ public class OverlayForm : Form
             Write-OcrLog 'subtitles on'
         }
         Update-SubsVisible
+    }
+
+    # v59: a screenshot with the subtitle in one press (asked by the user: "a screenshot with the subtitle; the whole
+    # screen is fine"; chosen by the user: press once, in place of the v54 capture mode, which showed the subtitle in
+    # captures for 10 s while the user took the picture with another tool). The subtitle window and the choice cover
+    # are normally left out of screen captures (so the reading never reads them). Here they show in captures for a
+    # moment while the whole monitor of the game is copied, then they are left out again; the screen reading waits
+    # meanwhile. The picture goes to the "screenshots" folder and to the clipboard. The reading-area outlines stay out.
+    # v60 (asked by the user: "only the game window, the subtitle and the panel"): in place of the whole monitor, the
+    # game window, the subtitle window, the choice cover and the panel (those shown) are copied each from the screen
+    # into one picture as big as all of them; what lies between them (desktop, other programs) is plain dark grey.
+    $script:shotN = 0
+    $script:shotT = [DateTime]::MinValue
+    $script:shotOk = $true
+    $script:shotNow = $false
+    function Save-SubShot {
+        if ($script:shotNow -or $script:noteOpen -or $script:pickOpen) { return }
+        $script:shotNow = $true
+        $wasBusy = $script:busy
+        $script:busy = $true
+        $bmp = $null
+        $err = ''
+        try {
+            if ($script:ocr) { [void]$form.ShowToCapture(); [void]$cform.ShowToCapture(); [void]$pform.ShowToCapture() }
+            # (the desktop shows the change from its next frame)
+            Start-Sleep -Milliseconds 150
+            $gb = Get-GameBox
+            $parts = @(, (New-Object System.Drawing.Rectangle([int]$gb[0], [int]$gb[1], [int][Math]::Max(1, $gb[2]), [int][Math]::Max(1, $gb[3]))))
+            foreach ($w in @($form, $cform, $pform)) {
+                if ($w.Visible -and $w.Width -gt 0 -and $w.Height -gt 0) { $parts += , $w.Bounds }
+            }
+            $u = $parts[0]
+            foreach ($r in $parts) { $u = [System.Drawing.Rectangle]::Union($u, $r) }
+            $bmp = New-Object System.Drawing.Bitmap([int]$u.Width, [int]$u.Height)
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            try {
+                $g.Clear([System.Drawing.Color]::FromArgb(24, 26, 32))
+                foreach ($r in $parts) { $g.CopyFromScreen([int]$r.X, [int]$r.Y, [int]($r.X - $u.X), [int]($r.Y - $u.Y), $r.Size) }
+            } finally { $g.Dispose() }
+        } catch {
+            $err = $_.Exception.Message
+        } finally {
+            if ($script:ocr) { [void]$form.HideFromCapture(); [void]$cform.HideFromCapture(); [void]$pform.HideFromCapture() }
+            $script:lastAll = $null
+            $script:busy = $wasBusy
+        }
+        $script:shotN++
+        $script:shotT = [DateTime]::Now
+        if ($bmp) {
+            try {
+                $dir = Join-Path $root 'screenshots'
+                if (-not (Test-Path $dir)) { [void](New-Item -ItemType Directory -Path $dir) }
+                $fn = ('shot_{0}_{1}.png' -f (Get-Date).ToString('yyyyMMdd_HHmmss'), $script:shotN)
+                $bmp.Save((Join-Path $dir $fn), [System.Drawing.Imaging.ImageFormat]::Png)
+                $clip = 'clipboard'
+                try { [System.Windows.Forms.Clipboard]::SetImage($bmp) } catch { $clip = 'no clipboard: ' + $_.Exception.Message }
+                Write-OcrLog ('screenshot: screenshots\{0} ({1}x{2}), {3}' -f $fn, $bmp.Width, $bmp.Height, $clip)
+            } catch { $err = $_.Exception.Message }
+            $bmp.Dispose()
+        }
+        $script:shotOk = (-not $err)
+        if ($err) { Write-OcrLog ('ERROR (screenshot): ' + $err) }
+        $script:shotNow = $false
+        if ($pform.Visible) { Update-Panel }
     }
 
     # Move mode: the window takes the mouse so it can be dragged; otherwise clicks go through to the game.
@@ -1292,7 +1367,7 @@ public class OverlayForm : Form
     }
 
     function Add-Mark {
-        if ($script:noteOpen) { return }
+        if ($script:noteOpen -or $script:pickOpen) { return }
         $front = [OverlayForm]::Foreground()
         $script:markN++
         $script:markT = [DateTime]::Now
@@ -1400,6 +1475,7 @@ public class OverlayForm : Form
             11 { Switch-Layout }
             12 { $script:panelOn = -not $script:panelOn }
             13 { Add-Mark }
+            14 { Save-SubShot }
         }
         $form.Invalidate()
         Save-Settings
@@ -1411,9 +1487,10 @@ public class OverlayForm : Form
     $timer.Interval = 2000
     $script:frontHwnd = [IntPtr]::Zero
     $timer.add_Tick({
-        if ($form.Visible) { $form.Raise() }
+        # (v58: not while the chapter and story window is open; it would be covered)
+        if ($form.Visible -and -not $script:pickOpen) { $form.Raise() }
         # reading-area outlines stay above the subtitle window
-        if ($script:regionsOn -and $rform.Visible) { $rform.Raise() }
+        if ($script:regionsOn -and $rform.Visible -and -not $script:pickOpen) { $rform.Raise() }
         # Note in the log when another program comes to the front (to tell why the game stopped taking input).
         if ($script:ocr) {
             $fh = [OverlayForm]::Foreground()
@@ -1481,7 +1558,24 @@ public class OverlayForm : Form
     $script:auto = $false
     $script:busy = $false
     $script:lastAll = $null
+    # stable: how long the same text has been read, in readings' worth of time (Get-Steps); stablePrev: its value
+    # at the reading before (-1: this reading is new text); stableAt: when this text was first read.
     $script:stable = 0
+    $script:stablePrev = -1
+    $script:stableAt = [DateTime]::Now
+    # v55: the time of this reading (set at the start of each tick of the reading timer).
+    $script:tickAt = [DateTime]::Now
+    # The rules were tuned for a reading every 0.25 s and counted readings ("two readings in a row" = 0.25 s,
+    # eight = 2 s). They now count time in steps of 0.25 s, so a shorter interval does not make them hurry.
+    # 0.03 s below each step: the Windows clock moves in 16 ms steps, so a reading 0.25 s later may measure 0.234 s.
+    $ruleStep = 0.25
+    function Get-Steps($since) {
+        return [int][Math]::Floor((($script:tickAt - $since).TotalSeconds + 0.03) / $ruleStep)
+    }
+    # The same text has just reached k steps at this reading (it may jump past k when a reading is late).
+    function Test-Crossed($k) {
+        return ($script:stablePrev -lt $k -and $script:stable -ge $k)
+    }
     $script:ocrErrors = 0
     $script:lastOcrMs = 0
     $script:mainOcrMs = 0
@@ -1492,7 +1586,15 @@ public class OverlayForm : Form
     function Write-OcrLog($msg) {
         # (v53: without developer mode only start, errors, chapter switches, the game window, on / off and learned
         # stage names; see devOn)
-        if (-not $script:devOn -and -not ([string]$msg -match '^(start:|ERROR|chapter switched|game window|subtitles (on|off)|stage name remembered)')) { return }
+        if (-not $script:devOn -and -not ([string]$msg -match '^(start:|ERROR|chapter switched|chapter chosen by hand|find the subtitle:|game window|subtitles (on|off)|stage name remembered)')) { return }
+        # (v65) error texts carry the script's path, inside the Windows user's own folder (its name is the user's
+        # name): write that folder as
+        # %USERPROFILE%, so a log shown to others (an issue on the public page) does not give the name away.
+        $msg = [string]$msg
+        $home0 = [string]$env:USERPROFILE
+        if ($home0.Length -gt 3) {
+            $msg = [regex]::Replace($msg, [regex]::Escape($home0), '%USERPROFILE%', [System.Text.RegularExpressions.RegexOptions]::IgnoreCase)
+        }
         try { [System.IO.File]::AppendAllText($logPath, ((Get-Date).ToString('HH:mm:ss.fff') + ' ' + $msg + "`r`n"), $utf8) } catch { }
     }
 
@@ -1544,6 +1646,7 @@ public class OverlayForm : Form
             $script:auto = $true
             [System.IO.File]::WriteAllText($logPath, '', $utf8)
             Write-OcrLog ('start: {0}, at {1} {2}, layout {3}, game {4}' -f $pick.Name, $stories[$script:si].id, ($script:li + 1), $script:mode, $script:gameProc)
+            Write-OcrLog ('reading every {0:N2} s' -f $script:readEvery)
             Write-Host 'Auto follow: ON (reads the game text under the subtitle window).'
             Write-Host '  The subtitle window will not appear in screenshots or recordings.'
         }
@@ -1558,6 +1661,7 @@ public class OverlayForm : Form
     # Recognize the text lines of a picture (top to bottom), each with its text and its box in the picture.
     function Get-OcrLines($bmp) {
         $ms = New-Object System.IO.MemoryStream
+        $sb = $null
         try {
             # BMP, not PNG: no compression to do (it is decoded again right away), much less work per reading.
             $bmp.Save($ms, [System.Drawing.Imaging.ImageFormat]::Bmp)
@@ -1583,9 +1687,10 @@ public class OverlayForm : Form
                 if ($x1 -le 0) { $x0 = 0.0; $y0 = 0.0 }
                 $out += [pscustomobject]@{ text = [string]$l.Text; x = $x0; y = $y0; w = ($x1 - $x0); h = ($y1 - $y0) }
             }
-            $sb.Dispose()
             return , $out
         } finally {
+            # (v65) also when the reading fails or takes too long (it was let go only after a good reading)
+            if ($sb) { $sb.Dispose() }
             $ms.Dispose()
         }
     }
@@ -1912,6 +2017,7 @@ public class OverlayForm : Form
     # next dialog line than the speaker of the current line (at least 0.6): the game went on to that line.
     $script:lastNameKey = ''
     $script:nameStable = 0
+    $script:nameAt = [DateTime]::Now
     # v36: the voice mark drawn right after the name (bars and dots) is read as junk letters after a space
     # ("Liv" + 3 junk letters in a real log). A short name with junk after it was too unlike the name (0.4),
     # so the name step never fired. The reading is now also cut after each word: "Liv", "Liv+junk".
@@ -1967,8 +2073,10 @@ public class OverlayForm : Form
     # boxNow: @(width, height) of the white letters in the text rows (fractions of the game width / height), or
     # $null. boxSeen: a box was seen since the last move (the first one after a move is that line's own text).
     # boxFresh: new text started since (after a wiped screen, dots only, two rows, or a wider box). boxSame:
-    # readings in a row with the fresh box unchanged (typing over). freshAt: when it started.
+    # readings' worth of time (Get-Steps, v55) with the fresh box unchanged (typing over), since boxAt.
+    # freshAt: when it started.
     $script:boxNow = $null; $script:boxSeen = $false; $script:boxFresh = $false; $script:boxSame = 0
+    $script:boxAt = [DateTime]::Now
     $script:freshAt = [DateTime]::MinValue; $script:widthLogged = $false; $script:widthNote = ''
     function Update-BoxFresh {
         $gb = $script:gameBox
@@ -1983,10 +2091,10 @@ public class OverlayForm : Form
         if ($small -and $script:boxSeen -and (-not $prev -or $prev[1] -le 0.012 -or $prev[1] -gt 0.05 -or $prev[0] -gt ($b[0] + 0.03))) {
             # (each new text restarts the wait, also when the last one was never placed)
             $script:freshAt = [DateTime]::Now
-            $script:boxFresh = $true; $script:boxSame = 0; $script:widthLogged = $false
+            $script:boxFresh = $true; $script:boxSame = 0; $script:boxAt = $script:tickAt; $script:widthLogged = $false
         } elseif ($script:boxFresh -and $prev -and [Math]::Abs($prev[0] - $b[0]) -le 0.005 -and [Math]::Abs($prev[1] - $b[1]) -le 0.005) {
-            $script:boxSame++
-        } elseif ($script:boxFresh) { $script:boxSame = 0 }
+            $script:boxSame = Get-Steps $script:boxAt
+        } elseif ($script:boxFresh) { $script:boxSame = 0; $script:boxAt = $script:tickAt }
         # Dots only count as this line's own text when the line has no letters ("......"): a line that starts with dots
         # and then letters ("......eung.") would otherwise take its own letters for new text (review 2026-11-30).
         if (-not $dots) { $script:boxSeen = $true }
@@ -2056,7 +2164,7 @@ public class OverlayForm : Form
     $script:barLine = -1       # the line shown because of the buttons (flat index); watched until left
     $script:barFrom = -1       # where we were before that
     $script:barMiss = 0
-    $script:barTick = 0
+    $script:barAt = [DateTime]::Now
     # v41: a word of 3 letters or more also counts with one wrong letter (a real log read 2 of the 5 right,
     # just enough; a third had one wrong letter).
     function Test-BarWord($k, $w) {
@@ -2203,9 +2311,9 @@ public class OverlayForm : Form
         if ($lines.Count -ge 2) { $rest = Get-Key ($lines[1..($lines.Count - 1)] -join '') }
 
         $isNew = ($all -ne $script:lastAll)
-        if (-not $isNew) { $script:stable++ }
+        if (-not $isNew) { $script:stablePrev = $script:stable; $script:stable = Get-Steps $script:stableAt }
         else {
-            $script:stable = 0; $script:lastAll = $all
+            $script:stable = 0; $script:stablePrev = -1; $script:stableAt = $script:tickAt; $script:lastAll = $all
             $nm = ''
             if ($script:nameRead) { $nm = '[' + $script:nameRead + '] ' }
             Write-OcrLog ('read: ' + $nm + ($lines -join ' / '))
@@ -2227,9 +2335,9 @@ public class OverlayForm : Form
         $atEnd = Test-StoryEnd $cur0
         # Speaker's name: read the same twice in a row?
         $nameKey = Get-Key $script:nameRead
-        if ($nameKey -eq $script:lastNameKey) { $script:nameStable++ }
+        if ($nameKey -eq $script:lastNameKey) { $script:nameStable = Get-Steps $script:nameAt }
         else {
-            $script:nameStable = 0; $script:lastNameKey = $nameKey
+            $script:nameStable = 0; $script:lastNameKey = $nameKey; $script:nameAt = $script:tickAt
             if ($nameKey -and -not $isNew) { Write-OcrLog ('name: ' + $script:nameRead) }
         }
         # v40: hidden (battle, menus), and the line to come back with is the first line of a story and cannot be
@@ -2257,7 +2365,7 @@ public class OverlayForm : Form
                             $script:barHits = 0
                             $script:progress = 1.0
                             Move-To $tg 'story screen again, its first line cannot be read'
-                            $script:barFrom = $cur0; $script:barLine = $tg; $script:barMiss = 0; $script:barTick = 0
+                            $script:barFrom = $cur0; $script:barLine = $tg; $script:barMiss = 0; $script:barAt = $script:tickAt
                             return
                         }
                     } else {
@@ -2275,8 +2383,9 @@ public class OverlayForm : Form
             # Gone four times in a row (2 s): it was not a story screen (or it was left): back and hide again.
             if ($script:barLine -ne $cur0 -or -not $script:gameBox) { $script:barLine = -1 }
             else {
-                $script:barTick++
-                if ($script:barTick % 2 -eq 0) {
+                # (v55: by time, 0.5 s with a little room, not every 2nd reading)
+                if (($script:tickAt - $script:barAt).TotalSeconds -ge 0.42) {
+                    $script:barAt = $script:tickAt
                     if (Test-StoryBar) { $script:barMiss = 0 }
                     else {
                         $script:barMiss++
@@ -2332,7 +2441,7 @@ public class OverlayForm : Form
                 if ($atEnd -and $script:stable -ge 8) { Set-Away $true 'end of the story, nothing on screen' }
                 return
             }
-            if ($script:stable -eq 1 -and $script:sync -eq 'ok' -and $nxI -ge 0 -and $flat[$nxI].text.Length -le $shortMax) {
+            if ((Test-Crossed 1) -and $script:sync -eq 'ok' -and $nxI -ge 0 -and $flat[$nxI].text.Length -le $shortMax) {
                 $script:progress = 1.0
                 Move-To $nxI 'no letters on screen'
                 return
@@ -2348,7 +2457,7 @@ public class OverlayForm : Form
         # the game is on the next line, whose text cannot be read. (2-12 line 39 "ji... hwigwannim..." by
         # Tipa: for 10 s only "Tipa" was read, in the text rows. Why the name sits there and why the text is
         # not read is not known yet, see the "y:" lines of the log. Replay of ten real logs: only that line moves.)
-        if ($script:stable -eq 3 -and $nameKey.Length -eq 0 -and $script:seenLine -eq $cur0) {
+        if ((Test-Crossed 3) -and $nameKey.Length -eq 0 -and $script:seenLine -eq $cur0) {
             $nlI = Get-NextDialog $cur0
             if ($nlI -ge 0 -and $flat[$nlI].name.Length -gt 0 -and $flat[$cur0].text.Length -ge 4 -and
                 $all.Length -le ($flat[$nlI].name.Length + 1) -and
@@ -2360,7 +2469,8 @@ public class OverlayForm : Form
             }
         }
         # Same text as last time and already handled: nothing to do (the first repeat is still used below).
-        if ($script:stable -gt 1) { return }
+        # (v55: the repeat that reaches one step, 0.22 s; repeats before it, at a short interval, are skipped too.)
+        if ($script:stablePrev -ge 0 -and -not (Test-Crossed 1)) { return }
 
         $cur = $flatIndex[('{0}:{1}' -f $script:si, $script:li)]
 
@@ -2494,7 +2604,7 @@ public class OverlayForm : Form
             # (letters in any order): voices with breaking letters (1-10 line 2 "hihi... domang?" read as
             # "6 hi.. do (Chinese letter)?", 1-11 line 14 read with "...sulga:" in front). At least 2 letters and
             # 40% in common, more than with the current line, and between half and twice its length.
-            if ($script:stable -eq 1 -and $ngI -ge 0 -and $all.Length -ge 2) {
+            if ((Test-Crossed 1) -and $ngI -ge 0 -and $all.Length -ge 2) {
                 $nt = $flat[$ngI].text
                 if ($nt.Length -gt 0 -and $all.Length -ge $nt.Length * 0.5 -and $all.Length -le $nt.Length * 2) {
                     $bn = [OverlayForm]::BagSim($all, $nt)
@@ -2508,7 +2618,7 @@ public class OverlayForm : Form
                     }
                 }
             }
-            if ($script:stable -eq 1 -and $script:sync -eq 'ok' -and $all.Length -le 3 -and $ngI -ge 0 -and
+            if ((Test-Crossed 1) -and $script:sync -eq 'ok' -and $all.Length -le 3 -and $ngI -ge 0 -and
                 $flat[$ngI].text.Length -ge 1 -and $flat[$ngI].text.Length -le 3) {
                 $script:progress = 1.0
                 Move-To $ngI 'short line read as other letters'
@@ -2529,6 +2639,7 @@ public class OverlayForm : Form
     $cform.TransparencyKey = $keyColor
     $script:choiceBoxes = @()
     $script:choiceMiss = 0
+    $script:choiceMissAt = [DateTime]::Now
     $script:choiceOn = $true
     if ($settings -and -not $preV23 -and $settings.choice -eq $false) { $script:choiceOn = $false }
     $script:choiceFontPx = 20
@@ -2684,9 +2795,10 @@ public class OverlayForm : Form
             }
         }
         if ($hit -eq 0) {
-            # Not there (yet), or already chosen. Hide after two misses in a row.
+            # Not there (yet), or already chosen. Hide after two misses in a row, 0.22 s apart or more (v55).
+            if ($script:choiceMiss -eq 0) { $script:choiceMissAt = $script:tickAt }
             $script:choiceMiss++
-            if ($script:choiceMiss -ge 2) { Hide-Choice }
+            if ($script:choiceMiss -ge 2 -and (Get-Steps $script:choiceMissAt) -ge 1) { Hide-Choice }
             return
         }
         $script:choiceMiss = 0
@@ -2737,7 +2849,6 @@ public class OverlayForm : Form
     # The same chapter must be read twice in a row before the subtitle file is switched.
     $script:seenChapter = ''      # chapter read on the game screen, like "18 <name>"
     $script:seenChapterOk = $true # a subtitle file for it exists
-    $script:chapTick = 0
     $script:chapCand = ''         # chapter read last time (to switch only when read twice)
     # The stage chosen on the chapter screen shows big at the right: "1-5<name>" (1920x1080 screenshot:
     # x 60%..77%, y 13%..17%). Read x 55%..100%, y 5%..32%; when a stage is read (once, since v37), put the
@@ -2800,6 +2911,362 @@ public class OverlayForm : Form
         if ($cm.Success) { return [int]$cm.Groups[1].Value }
         return -1
     }
+    # v57: choose the chapter by hand (asked by the user: side and event stories were never found, their names on
+    # the screen have no chapter number). v58 (asked by the user: "as easy to see as the subtitle on / off button,
+    # stories too, user friendly"; mock-ups chosen by the user: a two-pane window, a big button): a big blue button
+    # under the subtitle button opens a window with the chapters on the left (story order, a number tag for main
+    # chapters, "side" for the others, a green dot on the one in use) and the stories of the chapter chosen on the
+    # right (number, a hidden tag, "after the battle" and such in grey, "now" on the one being followed).
+    # Double-click a story, Enter or "start from this story": the subtitle goes to line 1 of that story (in another
+    # chapter file, that file is loaded first). Esc or "close" keeps everything. Screen reading waits while the
+    # window is open (it sits over the game, and the reading would go on in the modal loop).
+    $script:pickOpen = $false
+    $script:pickCache = @{}
+    # Story titles of a chapter file: the loaded one from memory, the others read once and kept.
+    function Get-PickStories($c) {
+        if ($c.file.Name -eq $pick.Name) { return , @(@($stories) | ForEach-Object { [string]$_.title }) }
+        if ($script:pickCache.ContainsKey($c.file.Name)) { return , $script:pickCache[$c.file.Name] }
+        # The "title" keys of the file in order: the chapter first, then one per story (steps have no "title";
+        # checked on the 30 files of v56). Reading the whole file as JSON is slow in PowerShell 5.1.
+        $t = @()
+        try {
+            $txt = [System.IO.File]::ReadAllText($c.file.FullName, $utf8)
+            $ms = [regex]::Matches($txt, '"title"\s*:\s*"((?:[^"\\]|\\.)*)"')
+            $t = @(for ($k = 1; $k -lt $ms.Count; $k++) { [regex]::Unescape($ms[$k].Groups[1].Value) })
+        }
+        catch { Write-OcrLog ('ERROR (choose the chapter): ' + $_.Exception.Message) }
+        $script:pickCache[$c.file.Name] = $t
+        return , $t
+    }
+    # Chapter title -> tag, name, main chapter or not ("01 <name>", "EX00 <name>", else a side / event story).
+    function Get-PickTag($title) {
+        $m = [regex]::Match([string]$title, '^(\d{2}) (.+)$')
+        if ($m.Success) { return , @($m.Groups[1].Value, $m.Groups[2].Value, $true) }
+        $m = [regex]::Match([string]$title, '^EX\d* (.+)$')
+        if ($m.Success) { return , @('EX', $m.Groups[1].Value, $true) }
+        return , @($ui.pickSide, [string]$title, $false)
+    }
+    # Story title -> hidden tag (the word "hidden" at the start, in Korean), name, the part in brackets at the end.
+    function Get-PickStory($title) {
+        $t = [string]$title; $hid = ''; $sub = ''
+        $m = [regex]::Match($t, '^(\uD788\uB4E0) (.+)$')
+        if ($m.Success) { $hid = $m.Groups[1].Value; $t = $m.Groups[2].Value }
+        $m = [regex]::Match($t, '^(.*\S)\s*\(([^()]+)\)$')
+        if ($m.Success) { $t = $m.Groups[1].Value; $sub = $m.Groups[2].Value }
+        return , @($hid, $t, $sub)
+    }
+    function Pick-Chapter {
+        if ($script:pickOpen -or $script:noteOpen) { return }
+        $script:pickOpen = $true
+        $front = [OverlayForm]::Foreground()
+        $wasBusy = $script:busy
+        $script:busy = $true
+        $selC = -1; $selS = -1
+        $px = [System.Drawing.GraphicsUnit]::Pixel
+        $fp = [Math]::Max(15, [int]($script:panelPx * 1.05))
+        $res = New-Object System.Collections.ArrayList   # fonts, brushes, pens, formats: disposed at the end
+        $fN = New-Object System.Drawing.Font('Malgun Gothic', [single]$fp, [System.Drawing.FontStyle]::Regular, $px)
+        $fBd = New-Object System.Drawing.Font('Malgun Gothic', [single]$fp, [System.Drawing.FontStyle]::Bold, $px)
+        $fSm = New-Object System.Drawing.Font('Malgun Gothic', [single]([Math]::Max(11, $fp * 0.82)), [System.Drawing.FontStyle]::Regular, $px)
+        $fSmB = New-Object System.Drawing.Font('Malgun Gothic', [single]([Math]::Max(11, $fp * 0.82)), [System.Drawing.FontStyle]::Bold, $px)
+        $fTag = New-Object System.Drawing.Font('Malgun Gothic', [single]([Math]::Max(10, $fp * 0.72)), [System.Drawing.FontStyle]::Bold, $px)
+        $cBg = [System.Drawing.Color]::FromArgb(16, 18, 24)
+        $cBar = [System.Drawing.Color]::FromArgb(11, 13, 18)
+        $cLine = [System.Drawing.Color]::FromArgb(30, 36, 48)
+        $cText = [System.Drawing.Color]::FromArgb(230, 233, 239)
+        $cDim = [System.Drawing.Color]::FromArgb(154, 163, 178)
+        $brBg = New-Object System.Drawing.SolidBrush($cBg)
+        $brText = New-Object System.Drawing.SolidBrush($cText)
+        $brDim = New-Object System.Drawing.SolidBrush($cDim)
+        $brSel = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(26, 38, 60))
+        $penSel = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(84, 136, 210), [single][Math]::Max(1.0, $fp * 0.08))
+        $brGreen = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(80, 210, 120))
+        $brOrange = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(255, 190, 120))
+        $brTagMain = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(59, 44, 16))
+        $brTagMainT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(242, 196, 109))
+        $penTagSide = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(58, 66, 82), [single]1)
+        $brTagSideT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(180, 188, 202))
+        $brHid = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(46, 33, 64))
+        $brHidT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(210, 178, 245))
+        $fmtPkMid = New-Object System.Drawing.StringFormat
+        $fmtPkMid.Alignment = [System.Drawing.StringAlignment]::Center
+        $fmtPkMid.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $fmtPkMid.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        $fmtL = New-Object System.Drawing.StringFormat
+        $fmtL.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $fmtL.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        $fmtL.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+        $fmtR = New-Object System.Drawing.StringFormat
+        $fmtR.Alignment = [System.Drawing.StringAlignment]::Far
+        $fmtR.LineAlignment = [System.Drawing.StringAlignment]::Center
+        $fmtR.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        foreach ($o in @($fN, $fBd, $fSm, $fSmB, $fTag, $brBg, $brText, $brDim, $brSel, $penSel, $brGreen, $brOrange,
+                $brTagMain, $brTagMainT, $penTagSide, $brTagSideT, $brHid, $brHidT, $fmtPkMid, $fmtL, $fmtR)) { [void]$res.Add($o) }
+        # Changed by the event handlers (a hashtable, so the handlers change this one and not a copy of their own).
+        $pk = @{ eps = @() }
+        $chTags = @()
+        foreach ($c in $chapterList) {
+            $tg = Get-PickTag $c.title
+            $chTags += , [pscustomobject]@{ tag = $tg[0]; name = $tg[1]; main = $tg[2]; file = $c.file.Name }
+        }
+        $dlg = New-Object System.Windows.Forms.Form
+        try {
+            $dlg.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::None
+            $dlg.Font = $fN
+            $dlg.Text = $ui.pickTitle
+            $dlg.BackColor = $cBg
+            $dlg.ForeColor = $cText
+            $dlg.FormBorderStyle = [System.Windows.Forms.FormBorderStyle]::FixedDialog
+            $dlg.MaximizeBox = $false; $dlg.MinimizeBox = $false
+            $dlg.TopMost = $true; $dlg.ShowInTaskbar = $false
+            $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+            $wa = [System.Windows.Forms.Screen]::FromPoint($pform.Location).WorkingArea
+            $W = [int][Math]::Min($fp * 48, $wa.Width - 40)
+            $H = [int][Math]::Min($fp * 37, $wa.Height - 80)
+            $m = [int]($fp * 0.6)
+            $topH = [int]($fp * 3.2); $botH = [int]($fp * 4.2); $hdH = [int]($fp * 2.0)
+            $leftW = [int]($fp * 19)
+            $listY = $topH + $hdH
+            $listH = $H - $botH - $listY - $m
+
+            # Where the subtitle is now: chapter, story, line.
+            $top = New-Object System.Windows.Forms.Panel
+            $top.Bounds = New-Object System.Drawing.Rectangle(0, 0, $W, $topH)
+            $top.BackColor = $cBg
+            $top.add_Paint({
+                param($s, $e)
+                $g = $e.Graphics
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+                $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+                $h = $top.ClientSize.Height
+                $d = [int]($fp * 0.62)
+                $x = [single]($fp * 1.0)
+                $g.FillEllipse($brGreen, [single]$x, [single](($h - $d) / 2), [single]$d, [single]$d)
+                $x += $d + $fp * 0.6
+                $st = $stories[$script:si]
+                $parts = @(@($ui.pickNow, $fSm, $brDim), @([string]$chapter.title, $fBd, $brText),
+                    @(('{0}. {1}' -f ($script:si + 1), (Get-PickStory $st.title)[1]), $fBd, $brOrange))
+                $lineTxt = ($ui.line -f ($script:li + 1), @($st.steps).Count)
+                $rw = [single]($g.MeasureString($lineTxt, $fSm).Width + $fp)
+                foreach ($p in $parts) {
+                    $room = $top.ClientSize.Width - $rw - $x
+                    if ($room -le $fp) { break }
+                    $pw = [single][Math]::Min($g.MeasureString([string]$p[0], $p[1]).Width, $room)
+                    $g.DrawString([string]$p[0], $p[1], $p[2], (New-Object System.Drawing.RectangleF([single]$x, [single]0, [single]$pw, [single]$h)), $fmtL)
+                    $x += $pw + $fp * 0.5
+                }
+                $g.DrawString($lineTxt, $fSm, $brDim, (New-Object System.Drawing.RectangleF([single]0, [single]0, [single]($top.ClientSize.Width - $fp), [single]$h)), $fmtR)
+                $lp = New-Object System.Drawing.Pen($cLine, [single]1)
+                $g.DrawLine($lp, 0, ($h - 1), $top.ClientSize.Width, ($h - 1))
+                $lp.Dispose()
+            })
+
+            $hdC = New-Object System.Windows.Forms.Label
+            $hdC.Text = $ui.pickChapters
+            $hdC.Font = $fSm; $hdC.ForeColor = $cDim; $hdC.BackColor = $cBg
+            $hdC.TextAlign = [System.Drawing.ContentAlignment]::BottomLeft
+            $hdC.Bounds = New-Object System.Drawing.Rectangle(($m + [int]($fp * 0.4)), $topH, ($leftW - 2 * $m - [int]($fp * 0.4)), ($hdH - [int]($fp * 0.3)))
+            $hdS = New-Object System.Windows.Forms.Label
+            $hdS.Font = $fSmB; $hdS.ForeColor = $cText; $hdS.BackColor = $cBg
+            $hdS.TextAlign = [System.Drawing.ContentAlignment]::BottomLeft
+            $hdS.AutoEllipsis = $true
+            $hdS.Bounds = New-Object System.Drawing.Rectangle(($leftW + $m + [int]($fp * 0.4)), $topH, ($W - $leftW - 2 * $m), ($hdH - [int]($fp * 0.3)))
+            $sep = New-Object System.Windows.Forms.Panel
+            $sep.BackColor = $cLine
+            $sep.Bounds = New-Object System.Drawing.Rectangle($leftW, $topH, 1, ($H - $botH - $topH))
+
+            $lbC = New-Object System.Windows.Forms.ListBox
+            $lbS = New-Object System.Windows.Forms.ListBox
+            foreach ($lb in @($lbC, $lbS)) {
+                $lb.DrawMode = [System.Windows.Forms.DrawMode]::OwnerDrawFixed
+                $lb.ItemHeight = [int]($fp * 2.7)
+                $lb.IntegralHeight = $false
+                $lb.BorderStyle = [System.Windows.Forms.BorderStyle]::None
+                $lb.BackColor = $cBg
+                $lb.ForeColor = $cText
+            }
+            $lbC.Bounds = New-Object System.Drawing.Rectangle($m, $listY, ($leftW - 2 * $m), $listH)
+            $lbS.Bounds = New-Object System.Drawing.Rectangle(($leftW + $m), $listY, ($W - $leftW - 2 * $m), $listH)
+            for ($i = 0; $i -lt $chTags.Count; $i++) { [void]$lbC.Items.Add($i) }
+
+            $lbC.add_DrawItem({
+                param($s, $e)
+                if ($e.Index -lt 0 -or $e.Index -ge $chTags.Count) { return }
+                $it = $chTags[$e.Index]
+                $g = $e.Graphics
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+                $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+                $r = $e.Bounds
+                $g.FillRectangle($brBg, $r)
+                if (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0) {
+                    $p = Get-RoundPath ($r.X + 1) ($r.Y + 2) ($r.Width - 3) ($r.Height - 4) ([int]($fp * 0.4))
+                    $g.FillPath($brSel, $p); $g.DrawPath($penSel, $p); $p.Dispose()
+                }
+                $tw = [int]($fp * 2.6); $th = [int]($fp * 1.5)
+                $tx = $r.X + [int]($fp * 0.6); $ty = $r.Y + [int](($r.Height - $th) / 2)
+                $tp = Get-RoundPath $tx $ty $tw $th ([int]($fp * 0.25))
+                if ($it.main) { $g.FillPath($brTagMain, $tp); $tb = $brTagMainT } else { $g.DrawPath($penTagSide, $tp); $tb = $brTagSideT }
+                $tp.Dispose()
+                $g.DrawString([string]$it.tag, $fTag, $tb, (New-Object System.Drawing.RectangleF([single]$tx, [single]$ty, [single]$tw, [single]$th)), $fmtPkMid)
+                $nx = $tx + $tw + [int]($fp * 0.6)
+                $right = $r.Right - [int]($fp * 0.8)
+                if ($it.file -eq $pick.Name) {
+                    $d = [int]($fp * 0.5)
+                    $g.FillEllipse($brGreen, ($right - $d), ($r.Y + [int](($r.Height - $d) / 2)), $d, $d)
+                    $right -= $d + [int]($fp * 0.5)
+                }
+                $g.DrawString([string]$it.name, $fN, $brText, (New-Object System.Drawing.RectangleF([single]$nx, [single]$r.Y, [single]([Math]::Max(1, $right - $nx)), [single]$r.Height)), $fmtL)
+            })
+            $lbS.add_DrawItem({
+                param($s, $e)
+                if ($e.Index -lt 0 -or $e.Index -ge $pk.eps.Count) { return }
+                $it = $pk.eps[$e.Index]
+                $g = $e.Graphics
+                $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+                $g.TextRenderingHint = [System.Drawing.Text.TextRenderingHint]::AntiAliasGridFit
+                $r = $e.Bounds
+                $g.FillRectangle($brBg, $r)
+                if (($e.State -band [System.Windows.Forms.DrawItemState]::Selected) -ne 0) {
+                    $p = Get-RoundPath ($r.X + 1) ($r.Y + 2) ($r.Width - 3) ($r.Height - 4) ([int]($fp * 0.4))
+                    $g.FillPath($brSel, $p); $g.DrawPath($penSel, $p); $p.Dispose()
+                }
+                $x = $r.X + [int]($fp * 0.4)
+                $nw = [int]($fp * 1.7)
+                $g.DrawString([string]($e.Index + 1), $fSm, $brDim, (New-Object System.Drawing.RectangleF([single]$x, [single]$r.Y, [single]$nw, [single]$r.Height)), $fmtR)
+                $x += $nw + [int]($fp * 0.7)
+                if ($it.hid) {
+                    $tw = [int]($g.MeasureString([string]$it.hid, $fTag).Width + $fp * 0.5); $th = [int]($fp * 1.4)
+                    $ty = $r.Y + [int](($r.Height - $th) / 2)
+                    $tp = Get-RoundPath $x $ty $tw $th ([int]($fp * 0.25))
+                    $g.FillPath($brHid, $tp); $tp.Dispose()
+                    $g.DrawString([string]$it.hid, $fTag, $brHidT, (New-Object System.Drawing.RectangleF([single]$x, [single]$ty, [single]$tw, [single]$th)), $fmtPkMid)
+                    $x += $tw + [int]($fp * 0.5)
+                }
+                $right = $r.Right - [int]($fp * 0.8)
+                if ($it.cur) {
+                    $cw = [single]($g.MeasureString($ui.pickNow, $fSmB).Width)
+                    $g.DrawString($ui.pickNow, $fSmB, $brGreen, (New-Object System.Drawing.RectangleF([single]($right - $cw), [single]$r.Y, $cw, [single]$r.Height)), $fmtR)
+                    $right -= [int]($cw + $fp * 0.6)
+                }
+                if ($it.sub) {
+                    $sw = [single]($g.MeasureString([string]$it.sub, $fSm).Width)
+                    $g.DrawString([string]$it.sub, $fSm, $brDim, (New-Object System.Drawing.RectangleF([single]($right - $sw), [single]$r.Y, $sw, [single]$r.Height)), $fmtR)
+                    $right -= [int]($sw + $fp * 0.5)
+                }
+                $g.DrawString([string]$it.name, $fN, $brText, (New-Object System.Drawing.RectangleF([single]$x, [single]$r.Y, [single]([Math]::Max(1, $right - $x)), [single]$r.Height)), $fmtL)
+            })
+
+            # Bottom bar: hint, close, start.
+            $bot = New-Object System.Windows.Forms.Panel
+            $bot.BackColor = $cBar
+            $bot.Bounds = New-Object System.Drawing.Rectangle(0, ($H - $botH), $W, $botH)
+            $bw1 = [int]($fp * 5); $bw2 = [int]($fp * 8.5); $bh = [int]($fp * 2.8)
+            $by = [int](($botH - $bh) / 2)
+            $okB = New-Object System.Windows.Forms.Button
+            $okB.Text = $ui.pickOk
+            $okB.Font = $fBd
+            $okB.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+            $okB.FlatAppearance.BorderSize = 0
+            $okB.UseVisualStyleBackColor = $false
+            $okB.BackColor = [System.Drawing.Color]::FromArgb(30, 125, 70)
+            $okB.ForeColor = [System.Drawing.Color]::White
+            $okB.DialogResult = [System.Windows.Forms.DialogResult]::OK
+            $okB.Bounds = New-Object System.Drawing.Rectangle(($W - $m - $bw2), $by, $bw2, $bh)
+            $noB = New-Object System.Windows.Forms.Button
+            $noB.Text = $ui.pickCancel
+            $noB.Font = $fN
+            $noB.FlatStyle = [System.Windows.Forms.FlatStyle]::Flat
+            $noB.FlatAppearance.BorderColor = [System.Drawing.Color]::FromArgb(62, 66, 78)
+            $noB.UseVisualStyleBackColor = $false
+            $noB.BackColor = [System.Drawing.Color]::FromArgb(35, 38, 47)
+            $noB.ForeColor = $cText
+            $noB.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+            $noB.Bounds = New-Object System.Drawing.Rectangle(($W - $m - $bw2 - $m - $bw1), $by, $bw1, $bh)
+            $hint = New-Object System.Windows.Forms.Label
+            $hint.Text = $ui.pickHelp
+            $hint.Font = $fSm; $hint.ForeColor = $cDim; $hint.BackColor = $cBar
+            $hint.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+            $hint.AutoEllipsis = $true
+            $hint.Bounds = New-Object System.Drawing.Rectangle(($m + [int]($fp * 0.4)), 0, [Math]::Max(10, ($W - 4 * $m - $bw1 - $bw2)), $botH)
+            $bot.Controls.AddRange(@($hint, $noB, $okB))
+
+            # A chapter chosen on the left: its stories on the right (the story being followed, else the first, selected).
+            $lbC.add_SelectedIndexChanged({
+                $ci = $lbC.SelectedIndex
+                if ($ci -lt 0) { return }
+                $cc = $chapterList[$ci]
+                $dlg.Cursor = [System.Windows.Forms.Cursors]::WaitCursor
+                $titles = Get-PickStories $cc
+                $dlg.Cursor = [System.Windows.Forms.Cursors]::Default
+                $isCur = ($cc.file.Name -eq $pick.Name)
+                $list = @()
+                for ($k = 0; $k -lt $titles.Count; $k++) {
+                    $ps = Get-PickStory $titles[$k]
+                    $list += , [pscustomobject]@{ hid = $ps[0]; name = $ps[1]; sub = $ps[2]; cur = ($isCur -and $k -eq $script:si) }
+                }
+                $pk.eps = $list
+                $lbS.BeginUpdate()
+                $lbS.Items.Clear()
+                for ($k = 0; $k -lt $list.Count; $k++) { [void]$lbS.Items.Add($k) }
+                $lbS.EndUpdate()
+                $hdS.Text = ($ui.pickStories -f $chTags[$ci].name, $list.Count)
+                if ($isCur -and $script:si -lt $list.Count) { $lbS.SelectedIndex = $script:si }
+                elseif ($list.Count -gt 0) { $lbS.SelectedIndex = 0 }
+                if ($lbS.SelectedIndex -ge 0) { $lbS.TopIndex = [Math]::Max(0, $lbS.SelectedIndex - 3) }
+                $okB.Enabled = ($list.Count -gt 0)
+            })
+            $lbS.add_DoubleClick({ if ($lbS.SelectedIndex -ge 0) { $dlg.DialogResult = [System.Windows.Forms.DialogResult]::OK } })
+
+            $dlg.Controls.AddRange(@($top, $hdC, $hdS, $sep, $lbC, $lbS, $bot))
+            $dlg.AcceptButton = $okB; $dlg.CancelButton = $noB
+            $dlg.ClientSize = New-Object System.Drawing.Size($W, $H)
+            # Start on the chapter in use.
+            $cur = 0
+            for ($i = 0; $i -lt $chTags.Count; $i++) { if ($chTags[$i].file -eq $pick.Name) { $cur = $i } }
+            if ($chTags.Count -gt 0) {
+                $lbC.SelectedIndex = $cur
+                $lbC.TopIndex = [Math]::Max(0, $cur - 3)
+            }
+            # Next to the panel (where it was clicked), kept on that screen.
+            $x0 = [Math]::Max($wa.Left, [Math]::Min($pform.Left, $wa.Right - $dlg.Width))
+            $y0 = [Math]::Max($wa.Top, [Math]::Min($pform.Top, $wa.Bottom - $dlg.Height))
+            $dlg.Location = New-Object System.Drawing.Point([int]$x0, [int]$y0)
+            $dlg.add_Shown({
+                $dlg.Activate()
+                if ($lbC.SelectedIndex -ge 0) { $lbC.TopIndex = [Math]::Max(0, $lbC.SelectedIndex - 3) }
+                if ($lbS.SelectedIndex -ge 0) { $lbS.TopIndex = [Math]::Max(0, $lbS.SelectedIndex - 3) }
+                [void]$lbS.Focus()
+            })
+            if ($dlg.ShowDialog() -eq [System.Windows.Forms.DialogResult]::OK) { $selC = $lbC.SelectedIndex; $selS = $lbS.SelectedIndex }
+        } finally {
+            $dlg.Dispose()
+            foreach ($o in $res) { try { $o.Dispose() } catch { } }
+            $script:busy = $wasBusy
+            $script:pickOpen = $false
+        }
+        if ($selC -ge 0 -and $selS -ge 0) {
+            $c = $chapterList[$selC]
+            if ($c.file.Name -ne $pick.Name) {
+                Write-OcrLog ('chapter chosen by hand: {0} ({1})' -f $c.file.Name, $c.title)
+                Switch-Chapter $c.file
+                # the chapter name read last belongs to the screen before; read it anew
+                $script:seenChapter = ''; $script:seenChapterOk = $false; $script:chapCand = ''
+                $script:seenStage = ''
+            }
+            if ($selS -lt $stories.Count -and ($script:si -ne $selS -or $script:li -ne 0)) {
+                $script:si = $selS; $script:li = 0; $script:lastAll = $null; $script:progress = 1.0; $script:stable = 0
+                $script:boxSeen = $false; Clear-Fresh
+                $script:seenLine = -1; $script:barLine = -1
+                $script:altLo = -1; $script:altHi = -1; $script:altLabel = ''
+                Set-StageMiss ''
+                Write-OcrLog ('chapter chosen by hand: {0} 1/{1}' -f $stories[$selS].id, @($stories[$selS].steps).Count)
+                $form.Invalidate()
+                Save-Settings
+            }
+        }
+        # Back to the game.
+        [void][OverlayForm]::FocusWindow($front)
+    }
     # v50: how alike a stage name read on the chapter screen ($rk, letters only) is to a story title of the file
     # (without "hidden", the number and a "(...)" at the end): the better of edit distance and letters in common.
     $script:altLo = -1; $script:altHi = -1
@@ -2841,6 +3308,17 @@ public class OverlayForm : Form
         # v37: acted on at the first reading (asked by the user). Read twice in a row (about 2 s) missed a
         # stage chosen and started right away (1-11 in a real log).
         $script:stageCand = $label
+        # v57: a chapter whose title has no number (side and event stories, EX; chosen by hand with "choose the
+        # chapter") is kept: the stage number read here cannot point to it, and switching to the main chapter of
+        # that number undid the choice. A main chapter comes back with its chapter name (Invoke-ChapterCheck).
+        if ((Get-ChapterNo ([pscustomobject]@{ title = $chapter.title })) -lt 0) {
+            if ($script:seenStage -ne $label) {
+                $script:seenStage = $label
+                Write-OcrLog ('stage on screen: {0} -> kept {1} (a chapter without a number)' -f $label, $pick.Name)
+            }
+            $script:stageRes = @('warn', ($ui.pickKept -f [string]$chapter.title))
+            return
+        }
         # The chapter: switch the subtitle file when another chapter's file has that number.
         if ((Get-ChapterNo ([pscustomobject]@{ title = $chapter.title })) -ne $cn) {
             $hit = $null
@@ -2968,68 +3446,185 @@ public class OverlayForm : Form
     }
 
     $ocrTimer = New-Object System.Windows.Forms.Timer
-    $ocrTimer.Interval = 250
-    $script:awayTick = 0
+    $ocrTimer.Interval = [int][Math]::Round($script:readEvery * 1000)
+    # v55: the extra readings below go by time, not by counting ticks, so their pace does not change with the
+    # interval: 0.42 s = "every 0.5 s" with room for a late tick (at 0.15 s: every 3rd tick, 0.45 s).
+    $script:awayAt = [DateTime]::MinValue
+    $script:chapAt = [DateTime]::MinValue
     # "Find the place" (v34): while the story text is not followed (subtitles off), still read the chapter
     # name and the stage name, in turn, about once a second each, so a stage chosen on the chapter screen
     # sets the subtitle to its first line before the subtitles are switched on.
     # v39: always on (asked by the user; the on / off row is gone, a saved "locate": false is ignored).
     # The "find the place now" button under the game screen box asks for one reading at once.
-    $script:locTick = 0
-    $script:locateReq = $false
-    $script:locRes = $null   # @(kind, text, time) shown in the button for 5 s; kind busy / ok / warn
-    function Request-LocateNow {
+    # v61 (asked by the user: "keep finding the subtitle by itself when it is on, take out finding the chapter and
+    # story"): the chapter name and the stage name on the chapter screen are no longer read, in the background or by
+    # the "find the place now" button (gone). The chapter and story are chosen with the "chapter and story" button;
+    # inside that chapter the story text is followed as before (into the next story, and the whole chapter when lost).
+    # Invoke-ChapterCheck and Invoke-StageCheck stay in the file, not called.
+
+    # v62: "find the subtitle" button under the game screen box (asked by the user: a chapter or story chosen by
+    # mistake should be easy to put right; placed by the user under the box, where "find the place now" was).
+    # On a click the story text on screen is read once and looked for in all the chapter files, not only the one
+    # loaded. A clear fit (0.8 and 10 letters while the line is still being typed, like the "lost" rule) in one
+    # place, with no other text nearly as good (0.08), moves the subtitle there, loading that file first; a text
+    # also in the loaded file keeps that file. Less than 6 letters (......, "Ne.") is not tried: found everywhere.
+    $script:findReq = $false
+    $script:findRes = $null    # @(kind, text, time): busy / ok / warn, shown in the button for 5 s
+    $script:findCache = @{}    # file name -> dialog lines (letters only) of a chapter file that is not loaded
+    function Request-FindNow {
         if (-not $script:ocr) { return }
-        $script:locateReq = $true
-        $script:locRes = @('busy', $ui.locateBusy, [DateTime]::Now)
+        $script:findReq = $true
+        $script:findRes = @('busy', $ui.findBusy, [DateTime]::Now)
     }
-    # Read the stage name at once (moves to the first line of that story, like the reading in the background)
-    # and the chapter name once (its label still needs a second reading, which the background gives).
-    function Invoke-LocateNow {
-        $script:stageRes = $null
-        Invoke-StageCheck
-        # An error in the chapter reading only goes to the log: the stage result is what the button shows.
-        try { Invoke-ChapterCheck } catch { Write-OcrLog ('ERROR (find the place now, chapter): ' + ($_ | Out-String)) }
-        $r = $script:stageRes
-        if (-not $r) { $r = @('warn', $ui.locateNone) }
-        $script:locRes = @($r[0], $r[1], [DateTime]::Now)
-        Write-OcrLog ('find the place now: ' + $r[1])
-        if ($pform.Visible) { $pform.Invalidate() }
+    # Official text and speaker of the dialog lines of a chapter file, letters only. The steps that
+    # build_subtitles.py writes begin with the keys "a", "k" (= "dialog"), "so", "s", "o" in this order (the same as reading the files
+    # as JSON on all 30 files of v56; that is slow in PowerShell 5.1). When this finds nothing: the slow way.
+    function Get-FindLines($fi) {
+        if ($script:findCache.ContainsKey($fi.Name)) { return $script:findCache[$fi.Name] }
+        $tx = New-Object System.Collections.Generic.List[string]
+        $nm = New-Object System.Collections.Generic.List[string]
+        $txt = [System.IO.File]::ReadAllText($fi.FullName, $utf8)
+        $ms = [regex]::Matches($txt, '\x7B"a":-?\d+,"k":"dialog","so":"((?:[^"\\]|\\.)*)","s":"(?:[^"\\]|\\.)*","o":"((?:[^"\\]|\\.)*)"')
+        if ($ms.Count -gt 0) {
+            foreach ($m in $ms) {
+                $nm.Add((Get-Key ([regex]::Unescape($m.Groups[1].Value))))
+                $tx.Add((Get-Key ([regex]::Unescape($m.Groups[2].Value))))
+            }
+        } else {
+            foreach ($s in @((Read-JsonFile $fi.FullName).stories)) {
+                foreach ($st in @($s.steps)) {
+                    if ($st.k -eq 'dialog') { $nm.Add((Get-Key $st.so)); $tx.Add((Get-Key $st.o)) }
+                }
+            }
+        }
+        $r = [pscustomobject]@{ t = $tx.ToArray(); n = $nm.ToArray() }
+        $script:findCache[$fi.Name] = $r
+        return $r
+    }
+    function Set-FindRes($kind, $text, $logText) {
+        $script:findRes = @($kind, $text, [DateTime]::Now)
+        Write-OcrLog ('find the subtitle: ' + $logText)
+    }
+    # (v64) PowerShell variable names ignore case: $fb was $fB (the bold font of the panel), $t was $T. Names
+    # that differ only by case must not meet in one function or handler (dev/order_check.py looks).
+    function Invoke-FindNow {
+        if (-not $script:gameBox) { Set-FindRes 'warn' $ui.findNoGame 'game window not known'; return }
+        $gb = Get-GameBox
+        $a = $areas.story
+        $objs = Read-Region ($gb[0] + $gb[2] * $a[0]) ($gb[1] + $gb[3] * $a[1]) ($gb[2] * $a[2]) ($gb[3] * $a[3]) $true $false 'story'
+        # Two readings, as in normal play: the story area as it is (name plate band cut off) and the white text only.
+        $kept = @()
+        foreach ($o in $objs) {
+            $cy = $a[1] + (([double]$o.y + [double]$o.h / 2) / $gb[3])
+            if ($cy -ge $nameBandEnd) { $kept += $o }
+        }
+        $reads = @(, $kept)
+        if ($null -ne $script:whiteRead) { $reads += , @($script:whiteRead) }
+        $cands = @()
+        $seen = @()
+        foreach ($rd in $reads) {
+            $ls = @($rd | ForEach-Object { [string]$_.text })
+            $al = Get-Key ($ls -join '')
+            $seen += ($ls -join ' / ')
+            if ($al.Length -lt 6) { continue }
+            $f = ''; $r = ''
+            if ($ls.Count -ge 1) { $f = Get-Key $ls[0] }
+            if ($ls.Count -ge 2) { $r = Get-Key ($ls[1..($ls.Count - 1)] -join '') }
+            $cands += , @($f, $r, $al)
+        }
+        Write-OcrLog ('find the subtitle, read: ' + ($seen -join ' | '))
+        if ($cands.Count -eq 0) { Set-FindRes 'warn' $ui.findShort 'too short or nothing read'; return }
+        # The loaded file from memory, then the others. Every fit of 0.6 or more is kept: (score, text, file, reading).
+        $sets = @()
+        $ct = New-Object System.Collections.Generic.List[string]
+        $cn = New-Object System.Collections.Generic.List[string]
+        foreach ($c in $flat) { if ($c.ok -and $c.text.Length -gt 0) { $ct.Add($c.text); $cn.Add($c.name) } }
+        $sets += , @($pick, $ct.ToArray(), $cn.ToArray())
+        foreach ($ch in $chapterList) {
+            if ($ch.file.Name -eq $pick.Name) { continue }
+            $fl = Get-FindLines $ch.file
+            $sets += , @($ch.file, $fl.t, $fl.n)
+        }
+        $hits = New-Object System.Collections.ArrayList
+        foreach ($set in $sets) {
+            $lineT = $set[1]; $lineN = $set[2]
+            for ($i = 0; $i -lt $lineT.Length; $i++) {
+                $lt = $lineT[$i]
+                if ($lt.Length -eq 0) { continue }
+                for ($k = 0; $k -lt $cands.Count; $k++) {
+                    $cd = $cands[$k]
+                    $raw = [OverlayForm]::Sim($cd[2], $lt, 10)
+                    if ($lineN[$i].Length -gt 0 -and $cd[1].Length -gt 0 -and [OverlayForm]::Sim($lineN[$i], $cd[0], 1) -ge 0.6) {
+                        $r2 = [OverlayForm]::Sim($cd[1], $lt, 10)
+                        if ($r2 -gt $raw) { $raw = $r2 }
+                    }
+                    if ($raw -ge 0.6) { [void]$hits.Add(@($raw, $lt, $set[0], $k)) }
+                }
+            }
+        }
+        $best = $null
+        foreach ($h in $hits) { if ($null -eq $best -or $h[0] -gt $best[0]) { $best = $h } }
+        if ($null -eq $best -or $best[0] -lt 0.8) {
+            $bs = 0.0; if ($best) { $bs = $best[0] }
+            Set-FindRes 'warn' $ui.findNone ('no line fits (best {0:N2})' -f $bs); return
+        }
+        $rival = 0.0
+        $files = @{}
+        foreach ($h in $hits) {
+            if ($h[1] -eq $best[1]) { if ($h[0] -ge $best[0] - 0.02) { $files[$h[2].Name] = $h[2] } }
+            elseif ($h[0] -gt $rival) { $rival = $h[0] }
+        }
+        if ($rival -ge $best[0] - 0.08) {
+            Set-FindRes 'warn' $ui.findMany ('more than one text fits ({0:N2} and {1:N2})' -f $best[0], $rival); return
+        }
+        $target = $null
+        if ($files.ContainsKey($pick.Name)) { $target = $pick }
+        elseif ($files.Count -eq 1) { $target = @($files.Values)[0] }
+        else {
+            Set-FindRes 'warn' $ui.findMany ('the same text in {0} chapter files' -f $files.Count); return
+        }
+        $cd = $cands[$best[3]]
+        if ($target.Name -ne $pick.Name) {
+            Switch-Chapter $target
+            $script:seenChapter = ''; $script:seenChapterOk = $false; $script:chapCand = ''; $script:seenStage = ''
+        }
+        $curI = $flatIndex[('{0}:{1}' -f $script:si, $script:li)]
+        if ($null -eq $curI) { $curI = 0 }
+        $m = Find-Line $cd[0] $cd[1] $cd[2] 0 ($flat.Count - 1) 0.8 10 $curI $false ''
+        if ($m.idx -lt 0) { Set-FindRes 'warn' $ui.findNone 'the line was not found again in its file'; return }
+        $c = $flat[$m.idx]
+        $script:progress = Get-Progress $m.x $c
+        $script:lastAll = $null; $script:stable = 0
+        $script:boxSeen = $false; Clear-Fresh
+        $script:seenLine = -1; $script:barLine = -1
+        Set-StageMiss ''
+        Move-To $m.idx ('found by the find button, score {0:N2}' -f $m.raw)
+        Set-FindRes 'ok' ($ui.findOk -f [string]$stories[$c.si].title, ($c.li + 1)) ('{0} {1} {2}/{3}, score {4:N2}' -f $pick.Name, $stories[$c.si].id, ($c.li + 1), @($stories[$c.si].steps).Count, $m.raw)
     }
     $ocrTimer.add_Tick({
         if ($script:busy) { return }
-        if ($script:locateReq) {
-            $script:locateReq = $false
+        $script:tickAt = [DateTime]::Now
+        if ($script:findReq) {
+            $script:findReq = $false
             $script:busy = $true
             try {
-                Invoke-LocateNow
+                Invoke-FindNow
             } catch {
-                Write-OcrLog ('ERROR (find the place now): ' + ($_ | Out-String))
-                $script:locRes = @('warn', $ui.locateErr, [DateTime]::Now)
-                if ($pform.Visible) { $pform.Invalidate() }
+                Write-OcrLog ('ERROR (find the subtitle): ' + ($_ | Out-String))
+                $script:findRes = @('warn', $ui.findErr, [DateTime]::Now)
             } finally {
                 $script:busy = $false
             }
+            if ($pform.Visible) { $pform.Invalidate() }
             return
         }
-        if (-not $script:auto) {
-            if (-not $script:ocr) { return }
-            $script:locTick++
-            if ($script:locTick -lt 2) { return }
-            $script:locTick = 0
-            $script:busy = $true
-            try {
-                $script:chapFlip = -not $script:chapFlip
-                if ($script:chapFlip) { Invoke-ChapterCheck } else { Invoke-StageCheck }
-            } catch {
-                Write-OcrLog ('ERROR (find the place): ' + ($_ | Out-String))
-            } finally {
-                $script:busy = $false
-            }
-            return
-        }
+        # (v61: subtitles off = nothing is read; v34~v60 read the chapter and stage names meanwhile)
+        if (-not $script:auto) { return }
         # Story over (battle, menus; the subtitle hid itself): read only every other time (0.5 s), less work.
-        if ($script:away) { $script:awayTick++; if ($script:awayTick % 2 -ne 0) { return } }
+        if ($script:away) {
+            if (($script:tickAt - $script:awayAt).TotalSeconds -lt 0.42) { return }
+            $script:awayAt = $script:tickAt
+        }
         $script:busy = $true
         try {
             Invoke-AutoMatch
@@ -3038,23 +3633,8 @@ public class OverlayForm : Form
             # Typing along: when the reading has not grown for 1.2 s, the line is out (or cannot be read further,
             # like 1-5 line 23 whose letters break up): show all of it.
             if ($script:progress -lt 1 -and ([DateTime]::Now - $script:progT).TotalSeconds -gt 1.2) { Set-Progress 1.0 }
-            # While no story line is on screen: which chapter is shown? (Every 4th reading: 1 s, or 2 s when away.)
-            $script:chapTick++
-            # Every 2nd reading (0.5 s; 2 s while the story is over), chapter and stage in turn: each about once a second.
-            $lim = 2
-            if ($script:away) {
-                $lim = 4
-                # v47: the chapter screen is up (a name was read in the last 15 s): every reading, each name once a second
-                if (([DateTime]::Now - $script:menuSeenAt).TotalSeconds -lt 15) { $lim = 1 }
-            }
-            if ($script:chapTick -ge $lim) {
-                $script:chapTick = 0
-                # Chapter name and stage name in turn (one extra reading at a time, less work in battle).
-                if ($script:sync -ne 'ok' -or $script:away) {
-                    $script:chapFlip = -not $script:chapFlip
-                    if ($script:chapFlip) { Invoke-ChapterCheck } else { Invoke-StageCheck }
-                }
-            }
+            # (v61: the chapter and stage names are no longer read here; v21~v60 read them in turn when the text did
+            # not fit or the story was over)
             $script:ocrErrors = 0
         } catch {
             $script:ocrErrors++
@@ -3085,10 +3665,20 @@ public class OverlayForm : Form
         locateErr = 'could not read - click again'
         fit = 'Fit to resolution'; fitOnTxt = 'ON - follows the game window size'; fitOffTxt = 'OFF - stays where it is'
         gameFound = '{0} - {1}x{2}'
+        pickBtn = 'Chapter and story'; pickBtnSub = 'click for the list - side stories too'; pickTitle = 'Choose the chapter and story'
+        pickNow = 'now'; pickChapters = 'Chapters (story order)'; pickStories = 'Stories - {0} - {1}'; pickSide = 'side'
+        pickHelp = 'Double-click a story to start - Esc: close'; pickOk = 'Start from this story'; pickCancel = 'Close'
+        pickKept = '{0} kept (chosen by hand)'
+        findBtn = 'Find the subtitle'; findIdle = 'click while a line is on screen - all chapters'; findBusy = 'looking...'
+        findOk = '{0} - line {1}'; findShort = 'line too short or not read - click on a longer one'
+        findNone = 'no line fits - maybe a chapter without subtitles'; findMany = 'fits in more than one place - click on the next line'
+        findNoGame = 'game window not known - click the game window row'; findErr = 'could not read - click again'
         title = 'Subtitle helper'; auto = 'Follow the story text'; typing = 'Type along with the game'; choice = 'Choice translation'; layout = 'Subtitle place'
         subs = 'Subtitle window'; game = 'Game window'; on = 'ON'; off = 'OFF'; unavailable = 'not available'
         below = 'under the text'; cover = 'on top of the text'; shown = 'shown'; hidden = 'hidden'
         away = 'hidden by itself (no story text)'; move = 'Move subtitle window'; moveOn = 'ON - drag it, then click here'
+        capture = 'Screenshot with the subtitle'; shotIdle = 'click: game window, subtitle and panel only'
+        shotSaved = 'saved ({0}) - screenshots folder and clipboard'; shotErr = 'not taken - see ocr_log.txt'
         noteTitle = 'Mark {0} - what was wrong?'; noteHelp = 'Write what was wrong (optional). Enter: save - Esc: skip'
         noteOk = 'Save'; noteSkip = 'Skip'
         btnOn = 'Subtitles ON'; btnOnSub = 'click to turn off - Ctrl+Up'; btnAwaySub = 'hidden for now: no story text'
@@ -3153,6 +3743,13 @@ public class OverlayForm : Form
         if ($script:moveOn) { $rows += , @($ui.move, $ui.moveOn, 'warn', '', 'move') }
         else { $rows += , @($ui.move, $ui.off, 'off', '', 'move') }
 
+        # (v59) screenshot with the subtitle: what came of the last one, for 5 s
+        if ($script:shotN -gt 0 -and ([DateTime]::Now - $script:shotT).TotalSeconds -lt 5) {
+            if ($script:shotOk) { $rows += , @($ui.capture, ($ui.shotSaved -f $script:shotN), 'on', 'Ctrl+F12', 'capture') }
+            else { $rows += , @($ui.capture, $ui.shotErr, 'warn', 'Ctrl+F12', 'capture') }
+        }
+        else { $rows += , @($ui.capture, $ui.shotIdle, 'off', 'Ctrl+F12', 'capture') }
+
         # (v53: the reading-area outlines and the problem marks only in developer mode)
         if ($script:devOn) {
             if ($script:regionsOn) { $rows += , @($ui.regions, $ui.regionsOnTxt, 'on', '', 'regions') }
@@ -3170,29 +3767,29 @@ public class OverlayForm : Form
     # read on the game screen and the story / line being followed, in bigger letters than before (they were
     # small grey lines). x, y, width, height. v39: right under the big subtitle button (v35~v38 had the
     # "find the place" switch row between them).
+    # v58: under the "chapter and story" button (9.4 = its top 5.6 + 3.4 + 0.4; v39~v57: 5.6, under the subtitle button).
     function Get-PanelScreenBox {
         $pad = [int]($script:panelPx * 0.7)
-        return , @($pad, [int]($script:panelPx * 5.6), ($pform.ClientSize.Width - 2 * $pad), [int]($script:panelPx * 5.0))
+        return , @($pad, [int]($script:panelPx * 9.4), ($pform.ClientSize.Width - 2 * $pad), [int]($script:panelPx * 5.0))
     }
-    # v39: "find the place now" button under the game screen box (asked by the user: click it before entering a
-    # story). Its name on top, under it a hint or, for 5 s, the result. x, y, width, height.
-    function Get-PanelLocateButton {
+    # v62: "find the subtitle" button under the game screen box (v39~v60 "find the place now" was there, v61 none).
+    function Get-PanelFindButton {
         $sb = Get-PanelScreenBox
         return , @($sb[0], [int]($sb[1] + $sb[3] + $script:panelPx * 0.5), $sb[2], [int]($script:panelPx * 3.3))
     }
     function Get-PanelTop {
-        $lb = Get-PanelLocateButton
-        return [int]($lb[1] + $lb[3] + $script:panelPx * 0.7)
+        $fdb = Get-PanelFindButton
+        return [int]($fdb[1] + $fdb[3] + $script:panelPx * 0.7)
     }
-    # The small line in the button: text and brush.
-    function Get-LocateNote {
+    # The small line in the button: a hint, or for 5 s what came of the last click. Text and brush.
+    function Get-FindNote {
         if (-not $script:ocr) { return , @($ui.unavailable, $brushWarn) }
-        if ($script:locRes -and ([DateTime]::Now - $script:locRes[2]).TotalSeconds -lt 5) {
+        if ($script:findRes -and ([DateTime]::Now - $script:findRes[2]).TotalSeconds -lt 5) {
             $b = $brushWarn
-            if ($script:locRes[0] -eq 'ok') { $b = $brushOn } elseif ($script:locRes[0] -eq 'busy') { $b = $brushText }
-            return , @([string]$script:locRes[1], $b)
+            if ($script:findRes[0] -eq 'ok') { $b = $brushOn } elseif ($script:findRes[0] -eq 'busy') { $b = $brushText }
+            return , @([string]$script:findRes[1], $b)
         }
-        return , @($ui.locateIdle, $brushScrDim)
+        return , @($ui.findIdle, $brushScrDim)
     }
     # One line of panel text: smaller letters (down to 70%) when it does not fit the width, instead of
     # wrapping (v38: the room is one line high, so a wrapped end was cut off). $fmt may be $null.
@@ -3221,6 +3818,14 @@ public class OverlayForm : Form
     $brushBtnWait = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(48, 100, 168))
     $brushBtnOff = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(62, 66, 78))
     $brushBtnSub = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(225, 232, 240))
+    # v58: "chapter and story" button under the subtitle button, as big: blue with a light blue frame.
+    function Get-PanelPickButton {
+        $bt = Get-PanelButton
+        return , @($bt[0], [int]($bt[1] + $bt[3] + $script:panelPx * 0.4), $bt[2], $bt[3])
+    }
+    $brushPickBtn = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(47, 74, 120))
+    $penPickBtn = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(84, 136, 210), 1)
+    $brushPickSub = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(220, 230, 245))
     # "Game screen" box (v36): dark blue inside, light blue frame (amber on a warning).
     $brushScrBox = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(26, 38, 60))
     $brushScrLabel = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(150, 190, 240))
@@ -3260,6 +3865,25 @@ public class OverlayForm : Form
         $r2 = New-Object System.Drawing.RectangleF([single]$bt[0], [single]($bt[1] + $script:panelPx * 2.25), [single]$bt[2], [single]($script:panelPx * 1.1))
         $g.DrawString($t2, $fS, $brushBtnSub, $r2, $fmtC)
         $fBig.Dispose(); $fmtC.Dispose()
+
+        # v58: "chapter and story" button (opens Pick-Chapter).
+        $pb = Get-PanelPickButton
+        $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
+        $pp = Get-RoundPath $pb[0] $pb[1] $pb[2] $pb[3] ([int]($script:panelPx * 0.6))
+        $g.FillPath($brushPickBtn, $pp)
+        $penPickBtn.Width = [single][Math]::Max(1.0, $script:panelPx * 0.1)
+        $g.DrawPath($penPickBtn, $pp)
+        $pp.Dispose()
+        $fPk = New-Object System.Drawing.Font('Malgun Gothic', [single]($script:panelPx * 1.3), [System.Drawing.FontStyle]::Bold, $px)
+        $fmtP = New-Object System.Drawing.StringFormat
+        $fmtP.Alignment = [System.Drawing.StringAlignment]::Center
+        $fmtP.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
+        $fmtP.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
+        $rp1 = New-Object System.Drawing.RectangleF([single]$pb[0], [single]($pb[1] + $script:panelPx * 0.4), [single]$pb[2], [single]($script:panelPx * 1.9))
+        $g.DrawString($ui.pickBtn, $fPk, $brushText, $rp1, $fmtP)
+        $rp2 = New-Object System.Drawing.RectangleF([single]($pb[0] + $script:panelPx * 0.3), [single]($pb[1] + $script:panelPx * 2.25), [single]($pb[2] - $script:panelPx * 0.6), [single]($script:panelPx * 1.1))
+        Draw-PanelFit $g ([string]$ui.pickBtnSub) ([Math]::Max(10, $script:panelPx * 0.72)) $brushPickSub $rp2 $fmtP
+        $fPk.Dispose(); $fmtP.Dispose()
 
         # One switch row: state dot, name, shortcut on the right, state text under the name.
         $rowH = Get-PanelRowHeight
@@ -3319,10 +3943,10 @@ public class OverlayForm : Form
         $fSt.Dispose()
         $fmtEll.Dispose()
 
-        # "Find the place now" button (v39) under the box: its name, and under it a hint or the last result.
-        $lb = Get-PanelLocateButton
+        # v62: "find the subtitle" button under the box: its name, and under it a hint or the last result.
+        $fdb = Get-PanelFindButton
         $g.SmoothingMode = [System.Drawing.Drawing2D.SmoothingMode]::AntiAlias
-        $lp = Get-RoundPath $lb[0] $lb[1] $lb[2] $lb[3] ([int]($script:panelPx * 0.5))
+        $lp = Get-RoundPath $fdb[0] $fdb[1] $fdb[2] $fdb[3] ([int]($script:panelPx * 0.5))
         if ($script:ocr) { $g.FillPath($brushLocBtn, $lp) } else { $g.FillPath($brushBtnOff, $lp) }
         $penLocBtn.Width = [single][Math]::Max(1.0, $script:panelPx * 0.1)
         $g.DrawPath($penLocBtn, $lp)
@@ -3331,10 +3955,10 @@ public class OverlayForm : Form
         $fmtLc.Alignment = [System.Drawing.StringAlignment]::Center
         $fmtLc.FormatFlags = [System.Drawing.StringFormatFlags]::NoWrap
         $fmtLc.Trimming = [System.Drawing.StringTrimming]::EllipsisCharacter
-        $rL1 = New-Object System.Drawing.RectangleF([single]$lb[0], [single]($lb[1] + $script:panelPx * 0.3), [single]$lb[2], [single]($script:panelPx * 1.4))
-        $g.DrawString($ui.locateBtn, $fB, $brushText, $rL1, $fmtLc)
-        $ln = Get-LocateNote
-        $rL2 = New-Object System.Drawing.RectangleF([single]($lb[0] + $script:panelPx * 0.4), [single]($lb[1] + $script:panelPx * 1.8), [single]($lb[2] - $script:panelPx * 0.8), [single]($script:panelPx * 1.2))
+        $rL1 = New-Object System.Drawing.RectangleF([single]$fdb[0], [single]($fdb[1] + $script:panelPx * 0.3), [single]$fdb[2], [single]($script:panelPx * 1.4))
+        $g.DrawString($ui.findBtn, $fB, $brushText, $rL1, $fmtLc)
+        $ln = Get-FindNote
+        $rL2 = New-Object System.Drawing.RectangleF([single]($fdb[0] + $script:panelPx * 0.4), [single]($fdb[1] + $script:panelPx * 1.8), [single]($fdb[2] - $script:panelPx * 0.8), [single]($script:panelPx * 1.2))
         Draw-PanelFit $g $ln[0] ($script:panelPx * 0.8) $ln[1] $rL2 $fmtLc
         $fmtLc.Dispose()
 
@@ -3374,7 +3998,7 @@ public class OverlayForm : Form
             if ($pform.Bounds -ne $nb) { $pform.Bounds = $nb }
         }
         if (-not $pform.Visible) { $pform.Visible = $true }
-        $pform.Raise()
+        if (-not $script:pickOpen) { $pform.Raise() }   # (v58: the chapter and story window sits over the panel)
         $pform.Invalidate()
     }
 
@@ -3417,9 +4041,18 @@ public class OverlayForm : Form
                 Update-Panel
                 return
             }
-            $lb = Get-PanelLocateButton
-            if ($e.X -ge $lb[0] -and $e.X -le ($lb[0] + $lb[2]) -and $e.Y -ge $lb[1] -and $e.Y -le ($lb[1] + $lb[3])) {
-                Request-LocateNow
+            # (v58) the "chapter and story" button
+            $pb = Get-PanelPickButton
+            if ($e.X -ge $pb[0] -and $e.X -le ($pb[0] + $pb[2]) -and $e.Y -ge $pb[1] -and $e.Y -le ($pb[1] + $pb[3])) {
+                Pick-Chapter
+                $form.Invalidate()
+                Update-Panel
+                return
+            }
+            # (v62) the "find the subtitle" button
+            $fdb = Get-PanelFindButton
+            if ($e.X -ge $fdb[0] -and $e.X -le ($fdb[0] + $fdb[2]) -and $e.Y -ge $fdb[1] -and $e.Y -le ($fdb[1] + $fdb[3])) {
+                Request-FindNow
                 Update-Panel
                 return
             }
@@ -3433,6 +4066,7 @@ public class OverlayForm : Form
                     'layout' { Switch-Layout }
                     'subs' { Switch-Subs }
                     'move' { Switch-Move }
+                    'capture' { Save-SubShot }
                     'regions' { Switch-Regions }
                     'mark' { Add-Mark }
                     'game' { [void](Set-GameFromFront $false) }
