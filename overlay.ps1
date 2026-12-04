@@ -2967,13 +2967,13 @@ public class OverlayForm : Form
         if (-not $lab) { $lab = $ui.pickSide }
         return , @($lab, $title, $fill, [int]$c.cat)
     }
-    # Story title -> hidden tag (the word "hidden" at the start, in Korean), name, the part in brackets at the end.
+    # Story title -> hidden tag (the word "hidden" at the start, in Korean), name, part on the right (none now).
+    # v69: the "(before the battle)" / "(after the battle)" at the end stays in the name, as bright as the name
+    # (v58~v68 drew it dim on the right; build_subtitles.py writes both since v69).
     function Get-PickStory($title) {
         $t = [string]$title; $hid = ''; $sub = ''
         $m = [regex]::Match($t, '^(\uD788\uB4E0) (.+)$')
         if ($m.Success) { $hid = $m.Groups[1].Value; $t = $m.Groups[2].Value }
-        $m = [regex]::Match($t, '^(.*\S)\s*\(([^()]+)\)$')
-        if ($m.Success) { $t = $m.Groups[1].Value; $sub = $m.Groups[2].Value }
         return , @($hid, $t, $sub)
     }
     function Pick-Chapter {
