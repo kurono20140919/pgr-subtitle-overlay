@@ -2946,26 +2946,26 @@ public class OverlayForm : Form
         return , $t
     }
     # Chapter -> tag, name, filled tag or not, category number. v67: the tag is the category of the chapter file
-    # ("cat", ui text catN: "main 08", "side", "event", "sub EX" ...). Files without "cat": "01", "EX", else "side".
+    # ("cat", ui text catN: "main", "side", "event", "sub" ...). v70: the name keeps its number as in the game's
+    # story archive ("01 ...", "EX00 ...", "ER00 ..."; v67~v69 moved it into the tag and lost the "00" of EX00).
+    # Files without "cat": tag "01", "EX", else "side", as before v67.
     function Get-PickTag($c) {
         $title = [string]$c.title
         $lab = ''
         if ($c.cat -ge 0 -and $ui.ContainsKey('cat' + $c.cat)) { $lab = [string]$ui['cat' + $c.cat] }
         $fill = ($c.cat -eq 1)
+        if ($lab) { return , @($lab, $title, $fill, [int]$c.cat) }
         $m = [regex]::Match($title, '^(\d{2}) (.+)$')
         if ($m.Success) {
             $tag = $m.Groups[1].Value
-            if ($lab) { $tag = $lab + ' ' + $tag }
             return , @($tag, $m.Groups[2].Value, ($fill -or $c.cat -lt 0), [int]$c.cat)
         }
         $m = [regex]::Match($title, '^EX\d* (.+)$')
         if ($m.Success) {
             $tag = 'EX'
-            if ($lab) { $tag = $lab + ' EX' }
             return , @($tag, $m.Groups[1].Value, ($fill -or $c.cat -lt 0), [int]$c.cat)
         }
-        if (-not $lab) { $lab = $ui.pickSide }
-        return , @($lab, $title, $fill, [int]$c.cat)
+        return , @($ui.pickSide, $title, $fill, [int]$c.cat)
     }
     # Story title -> hidden tag (the word "hidden" at the start, in Korean), name, part on the right (none now).
     # v69: the "(before the battle)" / "(after the battle)" at the end stays in the name, as bright as the name
