@@ -463,7 +463,7 @@ public class OverlayForm : Form
     # Used to switch to the chapter shown on the game screen (see Invoke-ChapterCheck).
     $chapterList = New-Object System.Collections.ArrayList
     foreach ($f in $files) {
-        $t = ''; $cat = -1
+        $t = ''; $cat = -1; $who = ''
         try {
             $fs = [System.IO.File]::OpenRead($f.FullName)
             $buf = New-Object byte[] 600
@@ -475,8 +475,11 @@ public class OverlayForm : Form
             # v67: the category number of the chapter (1 main, 3 side, 5 golden, 6 event, 8 sub, 11 festival ...)
             $m = [regex]::Match($head, '"cat"\s*:\s*(\d+)')
             if ($m.Success) { $cat = [int]$m.Groups[1].Value }
+            # v68: the frame of a side story ("who", side stories only), shown dim on the right in the chapter list.
+            $m = [regex]::Match($head, '"who"\s*:\s*"([^"]*)"')
+            if ($m.Success) { $who = $m.Groups[1].Value }
         } catch { }
-        [void]$chapterList.Add([pscustomobject]@{ file = $f; title = $t; cat = $cat })
+        [void]$chapterList.Add([pscustomobject]@{ file = $f; title = $t; cat = $cat; who = $who })
     }
     # Start with the chapter used last time (no question any more: the chapter on the game screen is followed).
     $pick = $files[0]
@@ -3033,7 +3036,7 @@ public class OverlayForm : Form
         $chTags = @()
         foreach ($c in $chapterList) {
             $tg = Get-PickTag $c
-            $chTags += , [pscustomobject]@{ tag = $tg[0]; name = $tg[1]; main = $tg[2]; cat = $tg[3]; file = $c.file.Name }
+            $chTags += , [pscustomobject]@{ tag = $tg[0]; name = $tg[1]; main = $tg[2]; cat = $tg[3]; who = [string]$c.who; file = $c.file.Name }
         }
         $dlg = New-Object System.Windows.Forms.Form
         try {
@@ -3047,11 +3050,11 @@ public class OverlayForm : Form
             $dlg.TopMost = $true; $dlg.ShowInTaskbar = $false
             $dlg.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
             $wa = [System.Windows.Forms.Screen]::FromPoint($pform.Location).WorkingArea
-            $W = [int][Math]::Min($fp * 48, $wa.Width - 40)
+            $W = [int][Math]::Min($fp * 52, $wa.Width - 40)
             $H = [int][Math]::Min($fp * 37, $wa.Height - 80)
             $m = [int]($fp * 0.6)
             $topH = [int]($fp * 3.2); $botH = [int]($fp * 4.2); $hdH = [int]($fp * 2.0)
-            $leftW = [int]($fp * 20.5)
+            $leftW = [int]($fp * 25)
             $listY = $topH + $hdH
             $listH = $H - $botH - $listY - $m
 
@@ -3149,6 +3152,11 @@ public class OverlayForm : Form
                     $g.FillEllipse($brGreen, ($right - $d), ($r.Y + [int](($r.Height - $d) / 2)), $d, $d)
                     $right -= $d + [int]($fp * 0.5)
                 }
+                if ($it.who) {
+                    $sw = [single]($g.MeasureString([string]$it.who, $fSm).Width)
+                    $g.DrawString([string]$it.who, $fSm, $brDim, (New-Object System.Drawing.RectangleF([single]($right - $sw), [single]$r.Y, $sw, [single]$r.Height)), $fmtR)
+                    $right -= [int]($sw + $fp * 0.5)
+                }
                 $g.DrawString([string]$it.name, $fN, $brText, (New-Object System.Drawing.RectangleF([single]$nx, [single]$r.Y, [single]([Math]::Max(1, $right - $nx)), [single]$r.Height)), $fmtL)
             })
             $lbS.add_DrawItem({
@@ -3243,7 +3251,9 @@ public class OverlayForm : Form
                 $lbS.Items.Clear()
                 for ($k = 0; $k -lt $list.Count; $k++) { [void]$lbS.Items.Add($k) }
                 $lbS.EndUpdate()
-                $hdS.Text = ($ui.pickStories -f $chTags[$ci].name, $list.Count)
+                $hn = $chTags[$ci].name
+                if ($chTags[$ci].who) { $hn = $hn + ' (' + $chTags[$ci].who + ')' }
+                $hdS.Text = ($ui.pickStories -f $hn, $list.Count)
                 if ($isCur -and $script:si -lt $list.Count) { $lbS.SelectedIndex = $script:si }
                 elseif ($list.Count -gt 0) { $lbS.SelectedIndex = 0 }
                 if ($lbS.SelectedIndex -ge 0) { $lbS.TopIndex = [Math]::Max(0, $lbS.SelectedIndex - 3) }
