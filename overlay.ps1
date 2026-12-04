@@ -463,16 +463,20 @@ public class OverlayForm : Form
     # Used to switch to the chapter shown on the game screen (see Invoke-ChapterCheck).
     $chapterList = New-Object System.Collections.ArrayList
     foreach ($f in $files) {
-        $t = ''
+        $t = ''; $cat = -1
         try {
             $fs = [System.IO.File]::OpenRead($f.FullName)
             $buf = New-Object byte[] 600
             $nr = $fs.Read($buf, 0, 600)
             $fs.Dispose()
-            $m = [regex]::Match($utf8.GetString($buf, 0, $nr), '"title"\s*:\s*"([^"]*)"')
+            $head = $utf8.GetString($buf, 0, $nr)
+            $m = [regex]::Match($head, '"title"\s*:\s*"([^"]*)"')
             if ($m.Success) { $t = $m.Groups[1].Value }
+            # v67: the category number of the chapter (1 main, 3 side, 5 golden, 6 event, 8 sub, 11 festival ...)
+            $m = [regex]::Match($head, '"cat"\s*:\s*(\d+)')
+            if ($m.Success) { $cat = [int]$m.Groups[1].Value }
         } catch { }
-        [void]$chapterList.Add([pscustomobject]@{ file = $f; title = $t })
+        [void]$chapterList.Add([pscustomobject]@{ file = $f; title = $t; cat = $cat })
     }
     # Start with the chapter used last time (no question any more: the chapter on the game screen is followed).
     $pick = $files[0]
@@ -2938,13 +2942,27 @@ public class OverlayForm : Form
         $script:pickCache[$c.file.Name] = $t
         return , $t
     }
-    # Chapter title -> tag, name, main chapter or not ("01 <name>", "EX00 <name>", else a side / event story).
-    function Get-PickTag($title) {
-        $m = [regex]::Match([string]$title, '^(\d{2}) (.+)$')
-        if ($m.Success) { return , @($m.Groups[1].Value, $m.Groups[2].Value, $true) }
-        $m = [regex]::Match([string]$title, '^EX\d* (.+)$')
-        if ($m.Success) { return , @('EX', $m.Groups[1].Value, $true) }
-        return , @($ui.pickSide, [string]$title, $false)
+    # Chapter -> tag, name, filled tag or not, category number. v67: the tag is the category of the chapter file
+    # ("cat", ui text catN: "main 08", "side", "event", "sub EX" ...). Files without "cat": "01", "EX", else "side".
+    function Get-PickTag($c) {
+        $title = [string]$c.title
+        $lab = ''
+        if ($c.cat -ge 0 -and $ui.ContainsKey('cat' + $c.cat)) { $lab = [string]$ui['cat' + $c.cat] }
+        $fill = ($c.cat -eq 1)
+        $m = [regex]::Match($title, '^(\d{2}) (.+)$')
+        if ($m.Success) {
+            $tag = $m.Groups[1].Value
+            if ($lab) { $tag = $lab + ' ' + $tag }
+            return , @($tag, $m.Groups[2].Value, ($fill -or $c.cat -lt 0), [int]$c.cat)
+        }
+        $m = [regex]::Match($title, '^EX\d* (.+)$')
+        if ($m.Success) {
+            $tag = 'EX'
+            if ($lab) { $tag = $lab + ' EX' }
+            return , @($tag, $m.Groups[1].Value, ($fill -or $c.cat -lt 0), [int]$c.cat)
+        }
+        if (-not $lab) { $lab = $ui.pickSide }
+        return , @($lab, $title, $fill, [int]$c.cat)
     }
     # Story title -> hidden tag (the word "hidden" at the start, in Korean), name, the part in brackets at the end.
     function Get-PickStory($title) {
@@ -2986,6 +3004,14 @@ public class OverlayForm : Form
         $brTagMainT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(242, 196, 109))
         $penTagSide = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb(58, 66, 82), [single]1)
         $brTagSideT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(180, 188, 202))
+        # v67: outline and text colour of the category tags (filled gold: main chapters). Others: the side colours.
+        $tagPen = @{}; $tagBr = @{}
+        foreach ($kv in @(@(5, 96, 74, 30, 236, 190, 92), @(6, 40, 72, 104, 120, 192, 240), @(8, 40, 88, 62, 140, 214, 170),
+                @(11, 104, 50, 78, 240, 150, 190))) {
+            $tagPen[$kv[0]] = New-Object System.Drawing.Pen([System.Drawing.Color]::FromArgb($kv[1], $kv[2], $kv[3]), [single]1)
+            $tagBr[$kv[0]] = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb($kv[4], $kv[5], $kv[6]))
+            [void]$res.Add($tagPen[$kv[0]]); [void]$res.Add($tagBr[$kv[0]])
+        }
         $brHid = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(46, 33, 64))
         $brHidT = New-Object System.Drawing.SolidBrush([System.Drawing.Color]::FromArgb(210, 178, 245))
         $fmtPkMid = New-Object System.Drawing.StringFormat
@@ -3006,8 +3032,8 @@ public class OverlayForm : Form
         $pk = @{ eps = @() }
         $chTags = @()
         foreach ($c in $chapterList) {
-            $tg = Get-PickTag $c.title
-            $chTags += , [pscustomobject]@{ tag = $tg[0]; name = $tg[1]; main = $tg[2]; file = $c.file.Name }
+            $tg = Get-PickTag $c
+            $chTags += , [pscustomobject]@{ tag = $tg[0]; name = $tg[1]; main = $tg[2]; cat = $tg[3]; file = $c.file.Name }
         }
         $dlg = New-Object System.Windows.Forms.Form
         try {
@@ -3025,7 +3051,7 @@ public class OverlayForm : Form
             $H = [int][Math]::Min($fp * 37, $wa.Height - 80)
             $m = [int]($fp * 0.6)
             $topH = [int]($fp * 3.2); $botH = [int]($fp * 4.2); $hdH = [int]($fp * 2.0)
-            $leftW = [int]($fp * 19)
+            $leftW = [int]($fp * 20.5)
             $listY = $topH + $hdH
             $listH = $H - $botH - $listY - $m
 
@@ -3102,10 +3128,18 @@ public class OverlayForm : Form
                     $p = Get-RoundPath ($r.X + 1) ($r.Y + 2) ($r.Width - 3) ($r.Height - 4) ([int]($fp * 0.4))
                     $g.FillPath($brSel, $p); $g.DrawPath($penSel, $p); $p.Dispose()
                 }
-                $tw = [int]($fp * 2.6); $th = [int]($fp * 1.5)
+                if (-not $pk.tagW) {
+                    # v67: one width for every tag (the widest one), so the names start in one column.
+                    $wMax = 0
+                    foreach ($q in $chTags) { $wq = $g.MeasureString([string]$q.tag, $fTag).Width; if ($wq -gt $wMax) { $wMax = $wq } }
+                    $pk.tagW = [int][Math]::Max($fp * 2.6, $wMax + $fp * 0.9)
+                }
+                $tw = $pk.tagW; $th = [int]($fp * 1.5)
                 $tx = $r.X + [int]($fp * 0.6); $ty = $r.Y + [int](($r.Height - $th) / 2)
                 $tp = Get-RoundPath $tx $ty $tw $th ([int]($fp * 0.25))
-                if ($it.main) { $g.FillPath($brTagMain, $tp); $tb = $brTagMainT } else { $g.DrawPath($penTagSide, $tp); $tb = $brTagSideT }
+                if ($it.main) { $g.FillPath($brTagMain, $tp); $tb = $brTagMainT }
+                elseif ($tagPen.ContainsKey($it.cat)) { $g.DrawPath($tagPen[$it.cat], $tp); $tb = $tagBr[$it.cat] }
+                else { $g.DrawPath($penTagSide, $tp); $tb = $brTagSideT }
                 $tp.Dispose()
                 $g.DrawString([string]$it.tag, $fTag, $tb, (New-Object System.Drawing.RectangleF([single]$tx, [single]$ty, [single]$tw, [single]$th)), $fmtPkMid)
                 $nx = $tx + $tw + [int]($fp * 0.6)
@@ -3668,6 +3702,9 @@ public class OverlayForm : Form
         pickBtn = 'Chapter and story'; pickBtnSub = 'click for the list - side stories too'; pickTitle = 'Choose the chapter and story'
         pickNow = 'now'; pickChapters = 'Chapters (story order)'; pickStories = 'Stories - {0} - {1}'; pickSide = 'side'
         pickHelp = 'Double-click a story to start - Esc: close'; pickOk = 'Start from this story'; pickCancel = 'Close'
+        cat1 = 'main'; cat3 = 'side'; cat5 = 'golden'; cat6 = 'event'; cat7 = 'border'; cat8 = 'sub'; cat10 = 'collab'
+        cat11 = 'festival'; cat12 = 'unison'; cat13 = 'multi'; cat14 = 'ER'; cat15 = 'corridor'; cat16 = 'palette'
+        cat17 = 'cosmos'; cat1000 = 'promise'
         pickKept = '{0} kept (chosen by hand)'
         findBtn = 'Find the subtitle'; findIdle = 'click while a line is on screen - all chapters'; findBusy = 'looking...'
         findOk = '{0} - line {1}'; findShort = 'line too short or not read - click on a longer one'
